@@ -1,0 +1,41 @@
+{
+  "net": [
+    "net_ack_ratio",
+    "net_bytes_per_sec",
+    "net_bytes_ratio",
+    "net_conn_per_sec",
+    "net_num_connections",
+    "net_packets_per_sec",
+    "net_proto_icmp",
+    "net_proto_other",
+    "net_proto_tcp",
+    "net_proto_udp",
+    "net_syn_ratio",
+    "net_total_bytes_recv",
+    "net_total_bytes_sent",
+    "net_total_packets",
+    "net_unique_dst_ips",
+    "net_unique_dst_ports"
+  ],
+  "http": [
+    "http_error_4xx_rate",
+    "http_error_5xx_rate",
+    "http_req_per_sec",
+    "http_requests",
+    "http_unique_urls",
+    "http_url_diversity"
+  ],
+  "auth": [
+    "auth_attempts",
+    "auth_attempts_per_sec",
+    "auth_failure_rate",
+    "auth_failures"
+  ],
+  "time": [
+    "time_event_density",
+    "time_hour_cos",
+    "time_hour_sin",
+    "time_window_duration",
+    "time_window_size"
+  ]
+}

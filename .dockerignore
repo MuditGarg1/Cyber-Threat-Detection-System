@@ -1,0 +1,33 @@
+# Python virtualenv — not needed in the Docker image
+.venv/
+venv/
+env/
+
+# Trained models — mounted via Docker volume at runtime
+models/
+
+# Evaluation plots — mounted via Docker volume at runtime
+plots/
+
+# Python cache files
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# IDE / OS
+.vscode/
+.idea/
+*.DS_Store
+Thumbs.db
+
+# Git
+.git/
+.gitignore
+
+# Docs
+*.md
+
+# Notebook checkpoints
+.ipynb_checkpoints/

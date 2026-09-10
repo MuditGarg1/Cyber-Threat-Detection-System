@@ -1,0 +1,385 @@
+"""
+src/6_dashboard.py
+===================
+Real-time Streamlit dashboard for the threat alert stream.
+
+Features
+--------
+  - Live scrolling table of recent alerts (colour-coded by verdict)
+  - Running counters: KNOWN_ATTACK / UNKNOWN_THREAT / BENIGN
+  - Bar chart of detected attack class distribution (auto-updates)
+  - Anomaly score timeline chart
+  - Background Kafka consumer thread — no missed messages
+
+Usage
+-----
+  streamlit run src/6_dashboard.py
+
+  # Custom refresh rate and max rows to show
+  streamlit run src/6_dashboard.py -- --refresh-sec 2 --max-rows 200
+
+  # Point at a different Kafka broker
+  # Edit BOOTSTRAP_SERVERS in src/utils/kafka_config.py
+
+SIMPLIFIED vs PRODUCTION:
+  Streamlit auto-refreshes by re-running the script.  For a real SOC
+  dashboard you would use Grafana + Elasticsearch (ELK stack) which
+  handles millions of events and provides drill-down, saved searches,
+  and alerting rules — far beyond what Streamlit can do.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import threading
+import time
+from collections import deque
+from pathlib import Path
+
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+import streamlit as st
+
+# Add project root to path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from src.utils.kafka_config import TOPIC_ALERTS, get_consumer_config
+
+# =============================================================================
+# Streamlit page configuration (must be the FIRST st.* call)
+# =============================================================================
+st.set_page_config(
+    page_title="CyberThreat Monitor",
+    page_icon="🛡️",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+# =============================================================================
+# Custom CSS — dark theme with accent colours
+# =============================================================================
+st.markdown("""
+<style>
+    /* Dark background for main area */
+    .stApp { background-color: #0d1117; color: #c9d1d9; }
+
+    /* Metric cards */
+    [data-testid="metric-container"] {
+        background: #161b22;
+        border: 1px solid #30363d;
+        border-radius: 8px;
+        padding: 16px;
+    }
+
+    /* Verdict badge colours */
+    .badge-known    { background:#b91c1c; color:#fff; padding:2px 8px; border-radius:4px; font-size:0.8em; }
+    .badge-unknown  { background:#b45309; color:#fff; padding:2px 8px; border-radius:4px; font-size:0.8em; }
+    .badge-benign   { background:#15803d; color:#fff; padding:2px 8px; border-radius:4px; font-size:0.8em; }
+
+    /* Table header */
+    thead tr th { background-color: #161b22 !important; }
+
+    /* Scrollable alert table */
+    .alert-table { max-height: 400px; overflow-y: auto; }
+</style>
+""", unsafe_allow_html=True)
+
+# =============================================================================
+# Shared state — thread-safe deque filled by Kafka consumer thread
+# =============================================================================
+MAX_ALERTS = 500   # Keep the last N alerts in memory
+
+# st.session_state is not thread-safe; we use a module-level deque + lock instead
+_alert_deque: deque[dict] = deque(maxlen=MAX_ALERTS)
+_deque_lock  = threading.Lock()
+_consumer_started = False
+
+
+def kafka_consumer_thread(max_rows: int = MAX_ALERTS) -> None:
+    """
+    Background thread: continuously polls the alerts Kafka topic and
+    appends new alerts to _alert_deque.
+
+    Runs as a daemon thread — automatically killed when the main process exits.
+    """
+    from confluent_kafka import Consumer
+
+    consumer = Consumer(get_consumer_config("dashboard-group"))
+    consumer.subscribe([TOPIC_ALERTS])
+    print(f"[DASHBOARD] Kafka consumer started, subscribed to '{TOPIC_ALERTS}'")
+
+    try:
+        while True:
+            msg = consumer.poll(timeout=0.5)
+            if msg is None or msg.error():
+                continue
+            try:
+                alert = json.loads(msg.value().decode("utf-8"))
+                with _deque_lock:
+                    _alert_deque.appendleft(alert)  # newest first
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                continue
+    except Exception as e:
+        print(f"[DASHBOARD] Consumer thread error: {e}")
+    finally:
+        consumer.close()
+
+
+def start_kafka_thread() -> None:
+    """Start the background consumer thread (only once per Streamlit session)."""
+    global _consumer_started
+    if not _consumer_started:
+        t = threading.Thread(target=kafka_consumer_thread, daemon=True)
+        t.start()
+        _consumer_started = True
+
+
+# =============================================================================
+# Colour mapping for verdicts
+# =============================================================================
+VERDICT_COLOURS = {
+    "KNOWN_ATTACK":   "#ef4444",   # Red
+    "UNKNOWN_THREAT": "#f97316",   # Orange
+    "BENIGN":         "#22c55e",   # Green
+}
+
+VERDICT_EMOJI = {
+    "KNOWN_ATTACK":   "⚠️",
+    "UNKNOWN_THREAT": "🚨",
+    "BENIGN":         "✅",
+}
+
+
+def get_alerts_df() -> pd.DataFrame:
+    """Convert the shared deque to a DataFrame (thread-safe snapshot)."""
+    with _deque_lock:
+        alerts = list(_alert_deque)
+    if not alerts:
+        return pd.DataFrame()
+    return pd.DataFrame(alerts)
+
+
+# =============================================================================
+# Dashboard layout
+# =============================================================================
+
+def render_header() -> None:
+    col1, col2 = st.columns([3, 1])
+    with col1:
+        st.markdown("# 🛡️ CyberThreat Monitor")
+        st.markdown("Real-time threat detection powered by Kafka + Multi-Modal AI")
+    with col2:
+        st.markdown(f"**Last refresh:** `{time.strftime('%H:%M:%S')}`")
+
+
+def render_counters(df: pd.DataFrame) -> None:
+    c1, c2, c3, c4 = st.columns(4)
+    total         = len(df)
+    known_count   = (df["verdict"] == "KNOWN_ATTACK").sum()   if total > 0 else 0
+    unknown_count = (df["verdict"] == "UNKNOWN_THREAT").sum() if total > 0 else 0
+    benign_count  = (df["verdict"] == "BENIGN").sum()         if total > 0 else 0
+
+    c1.metric("Total Alerts",    total)
+    c2.metric("⚠️ Known Attacks",  known_count,   delta=None,
+              delta_color="inverse")
+    c3.metric("🚨 Unknown Threats", unknown_count, delta=None,
+              delta_color="inverse")
+    c4.metric("✅ Benign",         benign_count)
+
+
+def render_alert_table(df: pd.DataFrame, max_rows: int) -> None:
+    st.markdown("### 📋 Recent Alerts")
+    if df.empty:
+        st.info("Waiting for alerts from Kafka... Is the decision engine running?")
+        return
+
+    display_cols = [
+        "alert_time", "src_ip", "verdict", "class",
+        "confidence", "anomaly_score", "true_label",
+    ]
+    # Only keep columns that exist
+    display_cols = [c for c in display_cols if c in df.columns]
+    display_df   = df[display_cols].head(max_rows).copy()
+
+    if "alert_time" in display_df.columns:
+        display_df["alert_time"] = pd.to_datetime(
+            display_df["alert_time"], unit="s"
+        ).dt.strftime("%H:%M:%S")
+
+    if "confidence" in display_df.columns:
+        display_df["confidence"] = display_df["confidence"].apply(lambda x: f"{x:.3f}")
+
+    if "anomaly_score" in display_df.columns:
+        display_df["anomaly_score"] = display_df["anomaly_score"].apply(lambda x: f"{x:.3f}")
+
+    # Apply row background colour by verdict
+    def colour_verdict(row):
+        v = row.get("verdict", "BENIGN")
+        colour = {"KNOWN_ATTACK": "#3b0a0a", "UNKNOWN_THREAT": "#2d1b00", "BENIGN": "#0a1f0a"}
+        c = colour.get(v, "#0d1117")
+        return [f"background-color: {c}"] * len(row)
+
+    styled = display_df.style.apply(colour_verdict, axis=1)
+    st.dataframe(styled, use_container_width=True, height=380)
+
+
+def render_attack_distribution(df: pd.DataFrame) -> None:
+    st.markdown("### 📊 Attack Class Distribution")
+    if df.empty or "class" not in df.columns:
+        st.empty()
+        return
+
+    attack_df = df[df["verdict"] != "BENIGN"].copy()
+    if attack_df.empty:
+        st.success("No attacks detected yet — all traffic is benign.")
+        return
+
+    counts = attack_df["class"].value_counts().reset_index()
+    counts.columns = ["Attack Class", "Count"]
+
+    fig = px.bar(
+        counts, x="Attack Class", y="Count",
+        color="Count",
+        color_continuous_scale=["#f97316", "#ef4444"],
+        title="",
+        template="plotly_dark",
+        text="Count",
+    )
+    fig.update_traces(textposition="outside")
+    fig.update_layout(
+        plot_bgcolor="#0d1117",
+        paper_bgcolor="#0d1117",
+        font_color="#c9d1d9",
+        showlegend=False,
+        coloraxis_showscale=False,
+        margin=dict(l=20, r=20, t=10, b=40),
+    )
+    st.plotly_chart(fig, use_container_width=True)
+
+
+def render_anomaly_timeline(df: pd.DataFrame) -> None:
+    st.markdown("### 📈 Anomaly Score Timeline")
+    if df.empty or "anomaly_score" not in df.columns:
+        st.empty()
+        return
+
+    timeline_df = df[["alert_time", "anomaly_score", "verdict"]].copy()
+    timeline_df["alert_time"] = pd.to_datetime(timeline_df["alert_time"], unit="s")
+    timeline_df["anomaly_score"] = pd.to_numeric(timeline_df["anomaly_score"], errors="coerce")
+    timeline_df = timeline_df.dropna()
+
+    fig = go.Figure()
+    for verdict, colour in VERDICT_COLOURS.items():
+        mask = timeline_df["verdict"] == verdict
+        if mask.any():
+            sub = timeline_df[mask]
+            fig.add_trace(go.Scatter(
+                x=sub["alert_time"],
+                y=sub["anomaly_score"],
+                mode="markers",
+                name=f"{VERDICT_EMOJI[verdict]} {verdict}",
+                marker=dict(color=colour, size=6, opacity=0.8),
+            ))
+
+    fig.update_layout(
+        template="plotly_dark",
+        plot_bgcolor="#0d1117",
+        paper_bgcolor="#0d1117",
+        font_color="#c9d1d9",
+        xaxis_title="Time",
+        yaxis_title="Anomaly Score",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02),
+        margin=dict(l=20, r=20, t=10, b=40),
+        height=300,
+    )
+    st.plotly_chart(fig, use_container_width=True)
+
+
+def render_verdict_pie(df: pd.DataFrame) -> None:
+    if df.empty or "verdict" not in df.columns:
+        return
+    counts = df["verdict"].value_counts().reset_index()
+    counts.columns = ["Verdict", "Count"]
+    fig = px.pie(
+        counts, names="Verdict", values="Count",
+        color="Verdict",
+        color_discrete_map=VERDICT_COLOURS,
+        hole=0.4,
+        template="plotly_dark",
+    )
+    fig.update_layout(
+        paper_bgcolor="#0d1117",
+        font_color="#c9d1d9",
+        showlegend=True,
+        margin=dict(l=10, r=10, t=10, b=10),
+        height=280,
+    )
+    st.plotly_chart(fig, use_container_width=True)
+
+
+# =============================================================================
+# Sidebar
+# =============================================================================
+
+def render_sidebar() -> tuple[int, int]:
+    st.sidebar.markdown("## ⚙️ Settings")
+    refresh_sec = st.sidebar.slider("Refresh interval (s)", 1, 30, 3)
+    max_rows    = st.sidebar.slider("Max rows in table",     10, 200, 50)
+
+    st.sidebar.markdown("---")
+    st.sidebar.markdown("### 🎨 Verdict Legend")
+    st.sidebar.markdown("🔴 **KNOWN_ATTACK** — Classifier confident on a known class")
+    st.sidebar.markdown("🟠 **UNKNOWN_THREAT** — Anomaly score high, class unknown")
+    st.sidebar.markdown("🟢 **BENIGN** — Normal traffic")
+
+    st.sidebar.markdown("---")
+    st.sidebar.markdown("### 📡 Kafka Config")
+    st.sidebar.code(f"Topic: {TOPIC_ALERTS}\nBroker: localhost:9092")
+
+    st.sidebar.markdown("---")
+    st.sidebar.markdown(
+        "**Note:** This dashboard is simplified for demo purposes.\n\n"
+        "In production, use **Grafana + Elasticsearch** for scalable, "
+        "persistent SOC dashboarding."
+    )
+    return refresh_sec, max_rows
+
+
+# =============================================================================
+# Entry point
+# =============================================================================
+
+def main() -> None:
+    start_kafka_thread()
+
+    refresh_sec, max_rows = render_sidebar()
+    render_header()
+    st.markdown("---")
+
+    df = get_alerts_df()
+
+    render_counters(df)
+    st.markdown("---")
+
+    col_left, col_right = st.columns([3, 1])
+    with col_left:
+        render_alert_table(df, max_rows=max_rows)
+    with col_right:
+        st.markdown("### 🥧 Verdict Split")
+        render_verdict_pie(df)
+
+    st.markdown("---")
+    col_a, col_b = st.columns(2)
+    with col_a:
+        render_attack_distribution(df)
+    with col_b:
+        render_anomaly_timeline(df)
+
+    # Auto-refresh using Streamlit's rerun
+    time.sleep(refresh_sec)
+    st.rerun()
+
+
+if __name__ == "__main__":
+    main()

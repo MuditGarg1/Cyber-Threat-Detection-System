@@ -1,0 +1,35 @@
+# =============================================================================
+# requirements.txt — Cyber Threat Detection Pipeline
+# =============================================================================
+# Install with: pip install -r requirements.txt
+# Python 3.10+ required
+# =============================================================================
+
+# ── Kafka ─────────────────────────────────────────────────────────────────────
+confluent-kafka==2.4.0           # Official Confluent Kafka Python client
+
+# ── Data handling ─────────────────────────────────────────────────────────────
+pandas==2.2.2
+numpy==1.26.4
+
+# ── ML — classical ────────────────────────────────────────────────────────────
+scikit-learn==1.5.0              # IsolationForest, RandomForest baseline, metrics
+
+# ── ML — deep learning ────────────────────────────────────────────────────────
+# CPU-only PyTorch (avoids large CUDA download for a demo)
+# If you have a GPU, replace with: pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
+torch==2.3.0
+torchvision==0.18.0              # Needed by some torch utilities
+
+# ── Visualisation ─────────────────────────────────────────────────────────────
+matplotlib==3.9.0
+seaborn==0.13.2
+
+# ── Dashboard ─────────────────────────────────────────────────────────────────
+streamlit==1.35.0
+plotly==5.22.0                   # Interactive charts inside Streamlit
+
+# ── Utilities ─────────────────────────────────────────────────────────────────
+tqdm==4.66.4                     # Progress bars during training
+joblib==1.4.2                    # Model serialisation for sklearn objects
+python-dotenv==1.0.1             # Optional: load .env for config overrides

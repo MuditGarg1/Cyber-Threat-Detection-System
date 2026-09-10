@@ -1,0 +1,18 @@
+{
+  "dataset": "cicids2017",
+  "n_classes": 7,
+  "classes": [
+    "BENIGN",
+    "BOT",
+    "BRUTEFORCE",
+    "DDOS",
+    "DOS_HULK",
+    "PORTSCAN",
+    "WEB_ATTACK_XSS"
+  ],
+  "use_isolation_forest": false,
+  "epochs": 20,
+  "ae_epochs": 30,
+  "batch_size": 512,
+  "lr": 0.001
+}

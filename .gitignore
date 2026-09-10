@@ -1,0 +1,54 @@
+# =========================
+# Python
+# =========================
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# =========================
+# Environment / Secrets
+# =========================
+.env
+.env.*
+!.env.example
+
+# =========================
+# Jupyter
+# =========================
+.ipynb_checkpoints/
+
+# =========================
+# ML / Generated Data
+# =========================
+
+# Large datasets / generated CSV files
+data/*.csv
+
+# Trained model files
+models/*.pt
+models/*.pth
+models/*.joblib
+models/*.pkl
+
+# Generated plots
+plots/*.png
+plots/*.jpg
+plots/*.jpeg
+
+# =========================
+# IDE
+# =========================
+.vscode/
+.idea/
+
+# =========================
+# OS
+# =========================
+.DS_Store
+Thumbs.db
