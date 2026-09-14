@@ -113,6 +113,20 @@ services:
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
       KAFKA_CLUSTERS_0_ZOOKEEPER: zookeeper:2181
 
+  # ── Redis ──────────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: redis
+    networks:
+      - threat-net
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
 # =============================================================================
 # Application services  (all built from local Dockerfile)
 # =============================================================================
@@ -129,6 +143,7 @@ services:
       PYTHONUNBUFFERED: "1"
       # Python scripts resolve Kafka as "kafka:29092" when running inside Docker
       KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      REDIS_HOST: redis
     volumes:
       - models-vol:/app/models
       - plots-vol:/app/plots
@@ -200,7 +215,19 @@ services:
         condition: service_completed_successfully
     restart: on-failure
 
-  # ── Step 7: Streamlit dashboard ────────────────────────────────────────────
+  # ── Step 7: Redis Consumer (Caching alerts) ────────────────────────────────
+  redis-consumer:
+    <<: *app-base
+    container_name: redis-consumer
+    command: python src/7_redis_consumer.py
+    depends_on:
+      kafka:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: on-failure
+
+  # ── Step 8: Streamlit dashboard ────────────────────────────────────────────
   dashboard:
     <<: *app-base
     container_name: dashboard
@@ -211,6 +238,8 @@ services:
         --server.headless true
     depends_on:
       kafka:
+        condition: service_healthy
+      redis:
         condition: service_healthy
     ports:
       - "8501:8501"
