@@ -71,15 +71,19 @@ def main():
                 alert = json.loads(raw_value)
                 
                 # Push the raw JSON string to the front of the Redis list
-                r.lpush("recent_alerts", raw_value)
+                pipe = r.pipeline()
+                pipe.lpush("recent_alerts", raw_value)
                 # Trim the list to keep only the latest MAX_ALERTS
-                r.ltrim("recent_alerts", 0, MAX_ALERTS - 1)
+                pipe.ltrim("recent_alerts", 0, MAX_ALERTS - 1)
+                pipe.hincrby("alert_counts_v2", "total", 1)
+                pipe.hincrby("alert_counts_v2", str(alert.get("verdict", "UNKNOWN")), 1)
                 
                 # Optional: Update IP stats
                 src_ip = alert.get("src_ip", "unknown")
                 if alert.get("verdict") != "BENIGN":
-                    r.zincrby("top_attackers", 1, src_ip)
+                    pipe.zincrby("top_attackers", 1, src_ip)
                 
+                pipe.execute()
                 total_cached += 1
                 if total_cached % 50 == 0:
                     print(f"[REDIS-CONSUMER] Cached {total_cached} alerts so far.")

@@ -1,57 +1,32 @@
+
 # =============================================================================
-# docker-compose.yml — Full Cyber Threat Detection Pipeline
-# =============================================================================
-#
-# Services:
-#   Infrastructure:
-#     zookeeper   — ZooKeeper coordination for Kafka
-#     kafka       — Kafka broker (localhost:9092)
-#     kafka-ui    — Browser UI at http://localhost:8080
-#
-#   Pipeline (run in order):
-#     data-gen    — Generates synthetic feature CSV  (Step 2)
-#     trainer     — Trains the ML model              (Step 5)
-#     evaluator   — Runs evaluation + saves plots    (Step 8)
-#     producer    — Streams CSV rows into Kafka       (Step 3)
-#     consumer    — Extracts windowed features        (Step 4)
-#     engine      — Runs live threat inference        (Step 6)
-#     dashboard   — Streamlit UI at http://localhost:8501 (Step 7)
-#
-# Quick start (full pipeline with synthetic data):
-#   docker compose up -d zookeeper kafka kafka-ui
-#   docker compose run --rm data-gen
-#   docker compose run --rm trainer
-#   docker compose run --rm evaluator
-#   docker compose up -d producer consumer engine dashboard
-#
-# Or all at once (services with restart policies handle ordering):
-#   docker compose up -d
-#
-# Logs:
-#   docker compose logs -f engine
-#   docker compose logs -f dashboard
+# Cyber Threat Detection System
+# Windows Host + Ubuntu Capture Agent + Kali Linux
 # =============================================================================
 
-version: "3.8"
-
-# ── Shared network ────────────────────────────────────────────────────────────
 networks:
   threat-net:
     driver: bridge
 
-# ── Shared volumes ─────────────────────────────────────────────────────────────
 volumes:
-  models-vol:     # Trained model weights shared between trainer & engine
-  plots-vol:      # Evaluation plots shared between evaluator & dashboard
-  data-vol:       # CSV data shared between data-gen, producer & trainer
+  models-vol:
+  plots-vol:
+  data-vol:
 
-# =============================================================================
-# Infrastructure services
-# =============================================================================
+  kafka-existing-data:
+    external: true
+    name: "44594b92a2417ef1b64f8f3e380dbcfb8a1fa66b99aca965a7fa7d7f18ad63aa"
+
+  kafka-existing-secrets:
+    external: true
+    name: "c83105c9fc75009c7a6fde4647ddf5359cf773aa3087e8c8110dfce6628a2a4b"
 
 services:
 
-  # ── ZooKeeper ──────────────────────────────────────────────────────────────
+  # ===========================================================================
+  # ZooKeeper
+  # ===========================================================================
+
   zookeeper:
     image: confluentinc/cp-zookeeper:7.6.0
     container_name: zookeeper
@@ -68,7 +43,10 @@ services:
       timeout: 5s
       retries: 5
 
-  # ── Kafka broker ────────────────────────────────────────────────────────────
+  # ===========================================================================
+  # Kafka Broker
+  # ===========================================================================
+
   kafka:
     image: confluentinc/cp-kafka:7.6.0
     container_name: kafka
@@ -77,28 +55,46 @@ services:
     depends_on:
       zookeeper:
         condition: service_healthy
+
+    volumes:
+      - kafka-existing-data:/var/lib/kafka/data
+      - kafka-existing-secrets:/etc/kafka/secrets
+
     ports:
       - "9092:9092"
+      - "192.168.48.1:9093:9093"
+
     environment:
       KAFKA_BROKER_ID: 1
       KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
-      # PLAINTEXT      — used by other containers on threat-net (kafka:29092)
-      # PLAINTEXT_HOST — used by Python scripts on your laptop  (localhost:9092)
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+
+      # Internal Docker listener: 29092
+      # Windows IDE listener: 9092
+      # Ubuntu VM listener: 9093
+
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:29092,PLAINTEXT_HOST://0.0.0.0:9092,PLAINTEXT_VM://0.0.0.0:9093
+
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092,PLAINTEXT_VM://192.168.48.1:9093
+
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT,PLAINTEXT_VM:PLAINTEXT
+
       KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
       KAFKA_LOG_RETENTION_HOURS: 24
       KAFKA_LOG_SEGMENT_BYTES: 1073741824
       KAFKA_LOG_RETENTION_CHECK_INTERVAL_MS: 300000
+
     healthcheck:
       test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:9092"]
       interval: 15s
       timeout: 10s
       retries: 10
 
-  # ── Kafka UI (browser) ─────────────────────────────────────────────────────
+  # ===========================================================================
+  # Kafka UI
+  # ===========================================================================
+
   kafka-ui:
     image: provectuslabs/kafka-ui:latest
     container_name: kafka-ui
@@ -113,7 +109,10 @@ services:
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
       KAFKA_CLUSTERS_0_ZOOKEEPER: zookeeper:2181
 
-  # ── Redis ──────────────────────────────────────────────────────────────────
+  # ===========================================================================
+  # Redis
+  # ===========================================================================
+
   redis:
     image: redis:7-alpine
     container_name: redis
@@ -127,11 +126,10 @@ services:
       timeout: 5s
       retries: 5
 
-# =============================================================================
-# Application services  (all built from local Dockerfile)
-# =============================================================================
+  # ===========================================================================
+  # Common Application Configuration
+  # ===========================================================================
 
-  # Common build config anchored here and reused below
   x-app-base: &app-base
     build:
       context: .
@@ -141,7 +139,6 @@ services:
     environment:
       PYTHONIOENCODING: utf-8
       PYTHONUNBUFFERED: "1"
-      # Python scripts resolve Kafka as "kafka:29092" when running inside Docker
       KAFKA_BOOTSTRAP_SERVERS: kafka:29092
       REDIS_HOST: redis
     volumes:
@@ -149,7 +146,10 @@ services:
       - plots-vol:/app/plots
       - data-vol:/app/data
 
-  # ── Step 2: Synthetic data generator ──────────────────────────────────────
+  # ===========================================================================
+  # Synthetic Data Generator
+  # ===========================================================================
+
   data-gen:
     <<: *app-base
     container_name: data-gen
@@ -157,10 +157,12 @@ services:
       python data/generate_sample.py
         --rows 10000
         --out data/sample_features.csv
-    # One-shot — exits after generating the CSV
     restart: "no"
 
-  # ── Step 5: Model trainer ──────────────────────────────────────────────────
+  # ===========================================================================
+  # Model Trainer
+  # ===========================================================================
+
   trainer:
     <<: *app-base
     container_name: trainer
@@ -169,10 +171,12 @@ services:
         --features-csv data/sample_features.csv
     depends_on:
       - data-gen
-    # One-shot — exits after saving model weights
     restart: "no"
 
-  # ── Step 8: Evaluator ──────────────────────────────────────────────────────
+  # ===========================================================================
+  # Model Evaluator
+  # ===========================================================================
+
   evaluator:
     <<: *app-base
     container_name: evaluator
@@ -181,13 +185,12 @@ services:
         --features-csv data/sample_features.csv
     depends_on:
       - trainer
-    # One-shot — exits after saving evaluation plots
     restart: "no"
 
-  # ── Step 3: Feature vector injector (live stream into decision engine) ────
-  # Injects pre-computed feature vectors directly into the 'feature-vectors'
-  # Kafka topic, bypassing the raw event producer/consumer chain.
-  # Use --loop to replay indefinitely for a continuous demo.
+  # ===========================================================================
+  # Synthetic Feature Injector
+  # ===========================================================================
+
   producer:
     <<: *app-base
     container_name: producer
@@ -203,7 +206,10 @@ services:
         condition: service_completed_successfully
     restart: on-failure
 
-  # ── Step 6: Decision engine ────────────────────────────────────────────────
+  # ===========================================================================
+  # ML Decision Engine
+  # ===========================================================================
+
   engine:
     <<: *app-base
     container_name: engine
@@ -215,7 +221,10 @@ services:
         condition: service_completed_successfully
     restart: on-failure
 
-  # ── Step 7: Redis Consumer (Caching alerts) ────────────────────────────────
+  # ===========================================================================
+  # Redis Alert Consumer
+  # ===========================================================================
+
   redis-consumer:
     <<: *app-base
     container_name: redis-consumer
@@ -227,7 +236,10 @@ services:
         condition: service_healthy
     restart: on-failure
 
-  # ── Step 8: Streamlit dashboard ────────────────────────────────────────────
+  # ===========================================================================
+  # Streamlit Dashboard
+  # ===========================================================================
+
   dashboard:
     <<: *app-base
     container_name: dashboard

@@ -142,7 +142,17 @@ def load_and_prepare(csv_path: Path, dataset: str) -> tuple:
     # ── Fill NaN and scale ────────────────────────────────────────────────────
     X_all = df[net_cols + http_cols + auth_cols + time_cols].fillna(0).values.astype(np.float32)
     scaler = StandardScaler()
-    X_all  = scaler.fit_transform(X_all).astype(np.float32)
+    labels_for_split = df["label"].fillna("UNKNOWN").astype(str).str.strip().str.upper()
+    train_idx, _ = train_test_split(np.arange(len(df)), test_size=0.2,
+                                    stratify=labels_for_split, random_state=42)
+    scaler.fit(X_all[train_idx])
+    # Avoid amplifying nearly constant temporal columns.
+    for i, name in enumerate(net_cols + http_cols + auth_cols + time_cols):
+        if name in ("time_hour_sin", "time_hour_cos"):
+            scaler.scale_[i] = max(scaler.scale_[i], 1.0)
+        elif name in ("time_window_duration", "time_window_size"):
+            scaler.scale_[i] = max(scaler.scale_[i], 60.0)
+    X_all = scaler.transform(X_all).astype(np.float32)
 
     n_net  = len(net_cols)
     n_http = len(http_cols)
@@ -321,7 +331,7 @@ def train_autoencoder(
     print(f"\n[TRAIN] Phase 2A — Autoencoder training on "
           f"{benign_mask.sum():,} benign samples ({epochs} epochs)")
 
-    encoder = encoder.to(device)
+    encoder = encoder.to(device).eval()
     # Freeze encoder — we don't want classifier training to influence it further
     for param in encoder.parameters():
         param.requires_grad = False
@@ -413,7 +423,10 @@ def main():
     parser.add_argument("--lr",         type=float, default=1e-3)
     parser.add_argument("--use-isolation-forest", action="store_true",
                         help="Use IsolationForest instead of autoencoder for anomaly detection")
+    parser.add_argument("--models-dir", default="models_candidate")
     args = parser.parse_args()
+    global MODELS_DIR
+    MODELS_DIR = Path(args.models_dir)
 
     MODELS_DIR.mkdir(exist_ok=True)
 
@@ -449,17 +462,28 @@ def main():
     # ── Phase 2: Anomaly head ─────────────────────────────────────────────────
     use_if = args.use_isolation_forest or USE_ISOLATION_FOREST
 
+    train_idx, val_idx = train_test_split(np.arange(len(y)), test_size=0.2, stratify=y, random_state=42)
+    train_benign = benign_mask & np.isin(np.arange(len(y)), train_idx)
+    val_benign = benign_mask & np.isin(np.arange(len(y)), val_idx)
+    threshold = None
     if use_if:
-        train_isolation_forest(encoder, X_net, X_http, X_auth, X_time, benign_mask, device)
+        train_isolation_forest(encoder, X_net, X_http, X_auth, X_time, train_benign, device)
     else:
-        train_autoencoder(
+        ae = train_autoencoder(
             encoder, X_net, X_http, X_auth, X_time,
-            benign_mask=benign_mask,
+            benign_mask=train_benign,
             epochs=args.ae_epochs,
             batch_size=args.batch_size,
             lr=args.lr,
             device=device,
         )
+
+    if not use_if and val_benign.any():
+        encoder = encoder.cpu().eval()
+        ae = ae.cpu().eval()
+        with torch.no_grad():
+            fused = encoder(*(torch.from_numpy(a[val_benign]).float() for a in (X_net, X_http, X_auth, X_time)))
+            threshold = max(float(np.quantile(ae.anomaly_score(fused).numpy(), 0.99)), 1e-8)
 
     # ── Save metadata ─────────────────────────────────────────────────────────
     joblib.dump(label_encoder, MODELS_DIR / "label_encoder.joblib")
@@ -470,6 +494,7 @@ def main():
 
     # Save training config for reproducibility
     config = {
+        "anomaly_threshold": threshold,
         "dataset":              args.dataset,
         "n_classes":            n_classes,
         "classes":              list(label_encoder.classes_),

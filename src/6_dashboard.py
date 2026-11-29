@@ -35,6 +35,9 @@ import plotly.graph_objects as go
 import redis
 import streamlit as st
 
+# Add project root to path so we can import utils
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from src.utils.kafka_config import TOPIC_ALERTS  # noqa: E402
 
 # =============================================================================
 # Streamlit page configuration
@@ -135,7 +138,7 @@ def get_alerts_df() -> pd.DataFrame:
     try:
         r = get_redis_client()
         # Fetch up to 500 latest alerts from the Redis list
-        raw_alerts = r.lrange("recent_alerts", 0, 500)
+        raw_alerts = r.lrange("recent_alerts", 0, 499)
         
         if not raw_alerts:
             return pd.DataFrame()
@@ -225,7 +228,7 @@ def render_counters(df: pd.DataFrame) -> None:
         benign_count = 0
 
     c1.metric(
-        "Total Alerts",
+        "Recent alerts (max 500)",
         total
     )
 
@@ -305,10 +308,11 @@ def render_alert_table(
             display_df["alert_time"] = (
                 pd.to_datetime(
                     display_df["alert_time"],
-                    unit="s",
+                    unit="s", utc=True,
                 )
                 .dt
-                .strftime("%H:%M:%S")
+                .tz_convert("Asia/Kolkata")
+                .dt.strftime("%H:%M:%S")
             )
 
         except Exception:
@@ -525,8 +529,8 @@ def render_anomaly_timeline(
     timeline_df["alert_time"] = pd.to_datetime(
         timeline_df["alert_time"],
         unit="s",
-        errors="coerce",
-    )
+        errors="coerce", utc=True,
+    ).dt.tz_convert("Asia/Kolkata")
 
     timeline_df["anomaly_score"] = pd.to_numeric(
         timeline_df["anomaly_score"],
@@ -751,7 +755,8 @@ def main() -> None:
     # Streamlit reruns will reuse the same resource.
     # -------------------------------------------------------------------------
 
-    get_kafka_resource()
+    # Warm up Redis connection (cache_resource keeps it alive across reruns)
+    get_redis_client()
 
     # -------------------------------------------------------------------------
     # Sidebar
@@ -778,6 +783,18 @@ def main() -> None:
     # -------------------------------------------------------------------------
 
     render_counters(df)
+    try:
+        counts = get_redis_client().hgetall("alert_counts_v2")
+        st.caption(f"Alerts processed since counter upgrade: {counts.get('total', 0)} | Times: IST")
+    except Exception:
+        pass
+    if not df.empty:
+        verdict = st.selectbox("Filter verdict", ["All"] + sorted(df["verdict"].dropna().unique().tolist()))
+        ip = st.text_input("Filter source IP")
+        if verdict != "All":
+            df = df[df["verdict"] == verdict]
+        if ip:
+            df = df[df["src_ip"].astype(str).str.contains(ip, regex=False)]
 
     st.markdown("---")
 
@@ -824,9 +841,9 @@ def main() -> None:
     # Auto refresh
     # -------------------------------------------------------------------------
 
-    time.sleep(refresh_sec)
-
-    st.rerun()
+    if st.checkbox("Auto refresh", value=True):
+        time.sleep(refresh_sec)
+        st.rerun()
 
 
 # =============================================================================

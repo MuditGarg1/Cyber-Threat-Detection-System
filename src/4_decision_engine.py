@@ -184,9 +184,12 @@ def feat_dict_to_tensors(
 
         # Extract values in the same order the scaler was fitted on
         values = np.array(
-            [float(feat_dict.get(c, 0) or 0) for c in all_cols],
+            [float(feat_dict[c]) for c in all_cols],
             dtype=np.float32,
         ).reshape(1, -1)
+
+        if not np.isfinite(values).all():
+            raise ValueError("Non-finite feature values")
 
         # Apply the same scaler used during training
         values = scaler.transform(values).astype(np.float32)
@@ -275,6 +278,9 @@ def run_inference_loop(args):
     models_dir = Path(args.models_dir)
     (encoder, classifier, anomaly_model,
      label_encoder, scaler, config, use_if) = load_models(models_dir, device)
+
+    if args.anom_threshold is None:
+        args.anom_threshold = config.get("anomaly_threshold") or 0.50
 
     # Load feature column names (to reconstruct tensors from dict keys)
     with open(models_dir / "feature_names.json") as f:
@@ -406,8 +412,8 @@ def main():
                         help="Directory containing trained model files")
     parser.add_argument("--clf-threshold",  type=float, default=0.60,
                         help="Min classifier confidence for KNOWN_ATTACK (default: 0.60)")
-    parser.add_argument("--anom-threshold", type=float, default=0.50,
-                        help="Min anomaly score for UNKNOWN_THREAT (default: 0.50)")
+    parser.add_argument("--anom-threshold", type=float, default=None,
+                        help="Min anomaly score for UNKNOWN_THREAT (default: model calibration or 0.50)")
     args = parser.parse_args()
     run_inference_loop(args)
 

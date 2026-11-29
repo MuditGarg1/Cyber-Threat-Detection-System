@@ -24,22 +24,51 @@ ENV/
 .ipynb_checkpoints/
 
 # =========================
-# ML / Generated Data
+# Archives & Backups
 # =========================
+*.zip
+*.tar.gz
+*.rar
+*.7z
+*.backup
+*.bak
+*.old
+backup_*/
+backup*/
 
-# Large datasets / generated CSV files
+# Temporary dumps
+model_current_code.txt
+*.tmp
+
+# =========================
+# ML / Generated & Raw Data
+# =========================
+# Large datasets / raw captures / jsonl / logs
 data/*.csv
+data/*.jsonl
+data/*.txt
+!data/README_data.md
+data/*.pcap
+data/*.pcapng
 
-# Trained model files
+# Trained model binaries (keep metadata & config)
 models/*.pt
 models/*.pth
 models/*.joblib
 models/*.pkl
+models_candidate/
 
 # Generated plots
 plots/*.png
 plots/*.jpg
 plots/*.jpeg
+
+# =========================
+# Local Interview & Prep Files (Keep Private)
+# =========================
+interview_qna/
+INTERVIEW_*.md
+calibrate_demo.py
 
 # =========================
 # IDE

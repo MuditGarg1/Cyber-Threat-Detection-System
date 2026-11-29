@@ -100,6 +100,8 @@ def parse_event(msg_value: bytes, topic: str) -> RawEvent | None:
             http_url    = data.get("http_url"),
             auth_success= data.get("auth_success"),
             label       = data.get("label"),
+            tcp_flags   = int(data["tcp_flags"]) if data.get("tcp_flags") is not None else None,
+            src_port    = int(data["src_port"]) if data.get("src_port") is not None else None,
         )
     except (KeyError, ValueError, TypeError) as e:
         print(f"[CONSUMER] Failed to construct RawEvent: {e} | data={data}")
@@ -139,8 +141,8 @@ def main():
                         help="Path to save feature vectors as CSV (for offline training)")
     parser.add_argument("--max-messages", type=int, default=None,
                         help="Stop after processing this many raw messages")
-    parser.add_argument("--window", choices=["1min", "5min", "both"], default="both",
-                        help="Which window size(s) to use (default: both)")
+    parser.add_argument("--window", choices=["1min", "5min", "both"], default="1min",
+                        help="Which window size(s) to use (default: 1min)")
     args = parser.parse_args()
 
     # ── Set up Kafka consumer ────────────────────────────────────────────────
@@ -174,74 +176,47 @@ def main():
     # ── Counters ─────────────────────────────────────────────────────────────
     msg_count      = 0
     vector_count   = 0
-    last_evict_ts  = time.time()
+    last_expiry = time.monotonic()
 
-    print("[CONSUMER] Listening for events... (Ctrl+C to stop)\n")
+    def emit(feat_dict):
+        nonlocal vector_count, csv_writer, fieldnames
+        publish_feature_vector(producer, feat_dict)
+        vector_count += 1
+        if csv_file is not None:
+            row, fieldnames = features_to_csv_row(feat_dict, fieldnames)
+            if csv_writer is None:
+                csv_writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
+                csv_writer.writeheader()
+            csv_writer.writerow(row)
+        print(f"[CONSUMER] Window published: {feat_dict['src_ip']} | vectors={vector_count}")
 
+    print("[CONSUMER] Listening for events... (Ctrl+C to stop)")
     try:
         while _running:
-            # poll() blocks for up to POLL_TIMEOUT_MS ms, then returns None
             msg = consumer.poll(POLL_TIMEOUT_MS / 1000)
-
-            if msg is None:
-                # No message in this poll interval — check if it's time to
-                # evict stale window buckets from memory
-                if time.time() - last_evict_ts > 60:
-                    for store in stores:
-                        store.evict_old(time.time())
-                    last_evict_ts = time.time()
-                continue
-
-            if msg.error():
-                print(f"[CONSUMER] Kafka error: {msg.error()}")
-                continue
-
-            msg_count += 1
-            topic = msg.topic()
-            event = parse_event(msg.value(), topic)
-            if event is None:
-                continue
-
-            # Feed event into each window store and collect any closed windows
-            for store in stores:
-                for feat_dict in store.ingest(event):
-                    vector_count += 1
-
-                    # Publish to Kafka
-                    publish_feature_vector(producer, feat_dict)
-
-                    # Write to CSV if requested
-                    if csv_file is not None:
-                        row, fieldnames = features_to_csv_row(feat_dict, fieldnames)
-                        if csv_writer is None:
-                            # First row — write header then data
-                            csv_writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
-                            csv_writer.writeheader()
-                        csv_writer.writerow(row)
-
-                    if vector_count % 100 == 0:
-                        print(
-                            f"[CONSUMER] msgs={msg_count:,}  "
-                            f"vectors_emitted={vector_count:,}  "
-                            f"open_buckets={sum(len(s._buckets) for s in stores)}"
-                        )
-
-            # Check max-messages limit
+            producer.poll(0)
+            if msg is not None:
+                if msg.error():
+                    print(f"[CONSUMER] Kafka error: {msg.error()}")
+                else:
+                    msg_count += 1
+                    event = parse_event(msg.value(), msg.topic())
+                    if event is not None:
+                        for store in stores:
+                            for feat_dict in store.ingest(event):
+                                emit(feat_dict)
+            # Wall-clock expiry only in live mode, not historical CSV replay.
+            if not args.offline_csv and time.monotonic() - last_expiry >= 1:
+                for store in stores:
+                    for feat_dict in store.flush_expired(time.time()):
+                        emit(feat_dict)
+                last_expiry = time.monotonic()
             if args.max_messages and msg_count >= args.max_messages:
-                print(f"[CONSUMER] Reached --max-messages={args.max_messages}. Stopping.")
                 break
-
     finally:
-        # ── Graceful shutdown ────────────────────────────────────────────────
-        print("\n[CONSUMER] Flushing remaining window buckets...")
         for store in stores:
             for feat_dict in store.flush_all():
-                vector_count += 1
-                publish_feature_vector(producer, feat_dict)
-                if csv_file and csv_writer:
-                    row, fieldnames = features_to_csv_row(feat_dict, fieldnames)
-                    csv_writer.writerow(row)
-
+                emit(feat_dict)
         producer.flush(timeout=30)
         consumer.close()
         if csv_file:

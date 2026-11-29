@@ -56,6 +56,8 @@ class RawEvent:
     auth_success: Optional[bool] = None
     # Ground-truth label (present during training, absent in live inference)
     label: Optional[str] = None
+    tcp_flags: Optional[int] = None
+    src_port: Optional[int] = None
 
 
 @dataclass
@@ -70,6 +72,7 @@ class WindowBucket:
     total_bytes_sent: float = 0.0
     total_bytes_recv: float = 0.0
     num_connections: int = 0
+    seen_flows: set = field(default_factory=set)
 
     # Port diversity
     dst_ports: set = field(default_factory=set)
@@ -104,16 +107,21 @@ class WindowBucket:
         self.total_packets += event.packets
         self.total_bytes_sent += event.bytes_sent
         self.total_bytes_recv += event.bytes_recv
-        self.num_connections += 1
-        self.dst_ports.add(event.dst_port)
-        self.dst_ips.add(event.dst_ip)
-        self.protocol_counts[event.protocol] += 1
-
-        # Simple SYN heuristic: 1-packet connections are SYN-only (scan-like)
-        if event.packets == 1:
-            self.syn_count += 1
+        protocol = event.protocol.upper()
+        if event.src_port is None or event.tcp_flags is None and protocol == "TCP":
+            self.num_connections += 1
         else:
-            self.ack_count += 1
+            key = (event.src_ip, event.dst_ip, event.src_port, event.dst_port, protocol)
+            if key not in self.seen_flows:
+                self.seen_flows.add(key)
+                self.num_connections += 1
+        if protocol in ("TCP", "UDP"):
+            self.dst_ports.add(event.dst_port)
+        self.dst_ips.add(event.dst_ip)
+        self.protocol_counts[protocol] += 1
+        if protocol == "TCP" and event.tcp_flags is not None:
+            self.syn_count += int(bool(event.tcp_flags & 2))
+            self.ack_count += int(bool(event.tcp_flags & 16))
 
         if event.http_method is not None:
             self.http_requests += 1
@@ -162,9 +170,9 @@ class WindowBucket:
             "net_packets_per_sec": self.total_packets / duration,
             "net_conn_per_sec": self.num_connections / duration,
             # SYN ratio: high value = port/host scan signature
-            "net_syn_ratio": self.syn_count / max(self.num_connections, 1),
+            "net_syn_ratio": self.syn_count / max(sum(self.protocol_counts.values()), 1),
             # ACK ratio: complement of SYN — multi-packet established connections
-            "net_ack_ratio": self.ack_count / max(self.num_connections, 1),
+            "net_ack_ratio": self.ack_count / max(sum(self.protocol_counts.values()), 1),
             "net_bytes_ratio": (
                 self.total_bytes_sent
                 / max(self.total_bytes_sent + self.total_bytes_recv, 1)
@@ -286,6 +294,16 @@ class WindowStore:
             features["label"] = bucket.majority_label()
             yield features
         self._buckets.clear()
+
+    def flush_expired(self, current_time: float) -> Generator[dict, None, None]:
+        for key in list(self._buckets):
+            bucket = self._buckets[key]
+            if bucket.window_start + bucket.window_size + 5 <= current_time:
+                del self._buckets[key]
+                features = bucket.compute_features()
+                features.update(src_ip=bucket.src_ip, window_start=bucket.window_start,
+                                window_size=bucket.window_size, label=bucket.majority_label())
+                yield features
 
     def evict_old(self, current_time: float) -> None:
         """Remove buckets older than MAX_EVICT_AGE_SECONDS to free memory."""
